@@ -1,0 +1,5 @@
+# 封好、簽好的增量 Res 封包:必須位元組原封不動地存取。
+# manifest.json / revisions/*.json 已用 ECDSA 簽章,任何換行轉換(LF<->CRLF)都會讓
+# 位元組改變、簽章失效,客戶端就會拒收整包更新。blobs 是加密密文,更不能被動到。
+# 一律當二進位(-text):不轉換行、不套任何過濾器,checkout/commit 都位元組一致。
+Setup/*/ResPayload/** -text

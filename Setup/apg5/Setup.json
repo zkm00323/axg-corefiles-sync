@@ -7,6 +7,9 @@
     "remoteTargets": {
         "s3-space": "/corefiles/apg5"
     },
+    "resIncremental": {
+        "remoteSubPath": "res/apg"
+    },
     "getNeedURL": "https://server.axggame.com/download/apg5/output/index",
     "fileAmount": 20
 }
