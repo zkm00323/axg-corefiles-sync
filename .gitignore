@@ -8,5 +8,6 @@ Setup/*/Src/%19WJ/%0E%5C%5E%22%06S/
 
 build/release-state/
 build/notify-state/
+build/res-publish-state/
 build/tests/__pycache__
 .pytest_cache/

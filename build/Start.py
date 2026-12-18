@@ -12,6 +12,7 @@ import shutil
 import zipfile
 import subprocess
 import tempfile
+import hashlib
 import git
 import shlex
 
@@ -29,6 +30,10 @@ RELEASE_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "re
 # release.enabled 的產品身上存在,通知現在對所有 enabled=true 的產品都要生效,兩者
 # 必須是獨立的持久化。理由同上:放 build/ 底下、已加進 .gitignore。
 NOTIFY_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notify-state")
+
+# 增量 Res 自動上傳的去重狀態檔的家。理由同上(獨立持久化、放 build/ 底下、已加進
+# .gitignore):以 ResPayload/manifest.json 的 sha256 去重,內容沒變就不重傳。
+RES_PUBLISH_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "res-publish-state")
 
 PROJECT_ROOT = str(Path(__file__).parent.parent)
 
@@ -580,6 +585,20 @@ def validate_setup_json_v2(setup_path, folder_name, env_config):
             errors.extend(release_flow.validate_release_runtime(release_config, secrets))
         config['release'] = release_config
 
+        # 增量 Res 自動發布(預設關閉)。resIncremental.remoteSubPath 指明封好的 Res
+        # 封包(<product>/ResPayload/)要 rclone copy 到各 s3 target 的哪個子路徑
+        # (例 "res/apg")。key 不存在時 resIncremental 為 None,行為與加這段前逐字相同。
+        res_incremental = config.get('resIncremental')
+        if res_incremental is not None:
+            if not isinstance(res_incremental, dict):
+                errors.append("'resIncremental' must be an object")
+            else:
+                sub = res_incremental.get('remoteSubPath')
+                if not isinstance(sub, str) or not sub.strip():
+                    errors.append("'resIncremental.remoteSubPath' must be a non-empty string")
+                elif not is_valid_path(sub):
+                    errors.append(f"'resIncremental.remoteSubPath' is not a valid path: {sub}")
+
         if errors:
             return False, config, errors
 
@@ -669,7 +688,8 @@ def scan_setup_folders():
                 'fileAmount': config['fileAmount'],
                 'packageFormat': config.get('packageFormat', 'zip'),
                 'archiveToolPath': config.get('archiveToolPath', ''),
-                'release': config.get('release')
+                'release': config.get('release'),
+                'resIncremental': config.get('resIncremental'),
             })
     
     return valid_folders
@@ -1042,6 +1062,82 @@ def process(data):
                 all_ok = False
         return all_ok
 
+    def _rclone_copy_res(remote_target, res_dir, res_subpath):
+        """用 rclone copy(只加不刪)把 ResPayload/ 的內容傳到 <bucket>/<res_subpath>/。
+        順序:blobs -> revisions -> manifest.json(最後),確保客戶端不會在 blob 齊全前
+        先讀到 manifest。用 copy 不是 sync——絕不刪掉舊 revision 遺留、仍被引用的 blob。"""
+        rclone_bin = remote_target.get("rclone_bin", env.get("rclone_bin", "rclone")).strip() or "rclone"
+        ensure_local_executable(rclone_bin, "Res 增量發布")
+        remote_name = f"axg_s3_{re.sub(r'[^a-zA-Z0-9_.-]', '_', remote_target.get('name', name.lower()))}"
+        bucket = remote_target["bucket"]
+        remote_base = f"{remote_name}:{bucket}/{res_subpath}"
+        config_lines = [
+            f"[{remote_name}]",
+            "type = s3",
+            f"provider = {remote_target.get('provider', 'Other')}",
+            "env_auth = false",
+            f"access_key_id = {remote_target['access_key_id']}",
+            f"secret_access_key = {remote_target['secret_access_key']}",
+            f"endpoint = {remote_target['endpoint']}",
+            f"region = {remote_target.get('region', 'auto') or 'auto'}",
+            f"no_check_bucket = {str(remote_target.get('no_check_bucket', False)).lower()}",
+            "",
+        ]
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".conf", delete=False) as temp_config:
+            temp_config.write("\n".join(config_lines))
+            temp_config_path = temp_config.name
+        try:
+            # blobs / revisions 是目錄,copy 進同名子目錄;manifest.json 最後 copyto。
+            for sub in ("blobs", "revisions"):
+                sub_dir = os.path.join(res_dir, sub)
+                if not os.path.isdir(sub_dir):
+                    continue
+                cmd = [rclone_bin, "--config", temp_config_path, "copy", sub_dir, f"{remote_base}/{sub}"]
+                print(f"[Res] rclone copy {sub} -> {res_subpath}/{sub}")
+                if not execute_with_timeout(cmd, timeout_seconds=300, max_retries=3):
+                    raise RuntimeError(f"rclone copy {sub} 失敗")
+            manifest_src = os.path.join(res_dir, "manifest.json")
+            cmd = [rclone_bin, "--config", temp_config_path, "copyto", manifest_src, f"{remote_base}/manifest.json"]
+            print(f"[Res] rclone copyto manifest.json -> {res_subpath}/manifest.json")
+            if not execute_with_timeout(cmd, timeout_seconds=300, max_retries=3):
+                raise RuntimeError("rclone copy manifest.json 失敗")
+        finally:
+            if os.path.exists(temp_config_path):
+                os.remove(temp_config_path)
+
+    def publish_res_incremental():
+        """把封好的增量 Res 封包(<product>/ResPayload/)自動上傳到各 s3 target 的
+        resIncremental.remoteSubPath(例 res/apg)。加密與簽章都在來源機器用 respack 做完、
+        以密文 + 簽好的 manifest commit 進來;這裡只搬檔,不碰任何金鑰。
+
+        去重:以 manifest.json 的 sha256 當信號,存 build/res-publish-state/<folder>.json,
+        內容沒變就不重傳(rclone copy 本身也冪等,這層只是省流量與日誌)。gated:Setup.json
+        沒有 resIncremental、或 ResPayload/ 不存在時直接 no-op,其他產品行為完全不變。"""
+        res_cfg = data.get("resIncremental")
+        if not res_cfg:
+            return
+        res_dir = os.path.join(path, "ResPayload")
+        manifest_path = os.path.join(res_dir, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            print(f"[Res] {name}: 設定了 resIncremental 但找不到 ResPayload/manifest.json,略過")
+            return
+        res_subpath = res_cfg["remoteSubPath"].strip().strip("/").replace("\\", "/")
+        s3_targets = [t for t in remote_targets if t.get("type") == "s3"]
+        if not s3_targets:
+            print(f"[Res] {name}: resIncremental 設定了但沒有 s3 target,略過")
+            return
+        with open(manifest_path, "rb") as f:
+            signal = hashlib.sha256(f.read()).hexdigest()
+        state_file = release_flow.state_path(RES_PUBLISH_STATE_DIR, name)
+        state = release_flow.load_state(state_file)
+        if state.get("lastPublishedResSignal") == signal:
+            return
+        for remote_target in s3_targets:
+            _rclone_copy_res(remote_target, res_dir, res_subpath)
+        state["lastPublishedResSignal"] = signal
+        release_flow.save_state(state_file, state)
+        print(f"[Res] {name}: 增量 Res 已上傳 -> {res_subpath}(signal {signal[:12]})")
+
     def files_count(folder):
         if not os.path.exists(folder):
             print(f"警告: {folder} 不存在，無法計算檔案數量")
@@ -1281,6 +1377,12 @@ def process(data):
                         notify_first_upload_of_new_version()
                     except Exception as e:
                         print(f"⚠️[Notify] notify check failed: {e}")
+                    # corefiles 上傳成功後,若本產品有設定增量 Res 就一併上傳(有開關、冪等、
+                    # 去重)。失敗只記一行、不影響已完成的 corefiles 發布與線程存活。
+                    try:
+                        publish_res_incremental()
+                    except Exception as e:
+                        print(f"⚠️[Res] 增量 Res 上傳失敗: {e}")
         except Exception as e:
             print(f"[Sync] reconcile failed: {e}")
 
