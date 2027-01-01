@@ -1275,6 +1275,32 @@ def process(data):
         state["lastNotifiedVersionSignal"] = commit
         release_flow.save_state(state_file, state)
 
+    def send_release_notes():
+        """把發版 commit 內文的更新資訊送到 server(DC 與客戶端都從那裡拿)。
+
+        呼叫端只在這一輪所有檔案都上傳完之後才呼叫。跟 release.enabled 無關,只共用
+        token 與網址設定。送成功才把 commit 記進 notify-state,失敗下一輪(60 秒)再送。
+        """
+        commit = release_flow.source_commit(PROJECT_ROOT, name)
+        if not commit:
+            return
+        state_file = release_flow.state_path(NOTIFY_STATE_DIR, name)
+        state = release_flow.load_state(state_file)
+        if state.get("lastReleaseNotesCommit") == commit:
+            return
+        notes = release_flow.parse_release_notes(release_flow.commit_body(PROJECT_ROOT, commit))
+        if not notes:
+            return
+        version, items = notes
+        secrets = release_flow.resolve_release_secrets(env)
+        client = release_flow.ReleaseClient(
+            secrets["apiBaseUrl"] or release_flow.DEFAULT_API_BASE_URL, secrets["token"]
+        )
+        client.post_notes(name.lower(), version, items)
+        state["lastReleaseNotesCommit"] = commit
+        release_flow.save_state(state_file, state)
+        print(f"✅[Notes] {name}: 更新資訊 v{version} 已送出({len(items)} 條)")
+
     def gen_file(target_index):
         print(f"[GenFile] generate {package_format} for index={target_index}")
         reset_gen_folder(gen_path)
@@ -1383,6 +1409,13 @@ def process(data):
                         publish_res_incremental()
                     except Exception as e:
                         print(f"⚠️[Res] 增量 Res 上傳失敗: {e}")
+                    else:
+                        # process_stop = 迴圈可能提早結束,這一輪的檔案沒有全部傳完。
+                        if not process_stop:
+                            try:
+                                send_release_notes()
+                            except Exception as e:
+                                print(f"⚠️[Notes] {name}: 更新資訊送出失敗,下一輪再送: {e}")
         except Exception as e:
             print(f"[Sync] reconcile failed: {e}")
 
