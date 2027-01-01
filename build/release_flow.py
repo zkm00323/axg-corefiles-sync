@@ -305,6 +305,9 @@ class ReleaseClient:
             body["reservationId"] = reservation_id
         return self._post(f"/release/{target}/publish", body)
 
+    def post_notes(self, target, version, items):
+        return self._post(f"/release/{target}/notes", {"version": version, "items": items})
+
     def _post(self, path, body):
         url = f"{self._base_url}{path}"
         last_error = None
@@ -410,6 +413,42 @@ def source_commit(repo_root, folder_name, runner=None):
         return sha or None
     except Exception:
         return None
+
+
+_NOTES_HEADER = re.compile(r"^\[更新資訊 +(\d+)\]$")
+
+
+def parse_release_notes(message):
+    """從 commit 內文取出更新資訊,回傳 (version, items);沒有區塊回 None。
+
+        [更新資訊 12]
+        - 第一條
+        - 第二條
+
+    區塊到空行或內文結尾為止,每行一條。
+    """
+    lines = iter(message.splitlines())
+    for line in lines:
+        header = _NOTES_HEADER.match(line.strip())
+        if header:
+            break
+    else:
+        return None
+    items = []
+    for line in lines:
+        item = re.sub(r"^- ", "", line.strip())
+        if not item:
+            break
+        items.append(item)
+    return (int(header.group(1)), items) if items else None
+
+
+def commit_body(repo_root, sha):
+    # 明寫 utf-8:Windows 上 text=True 會用系統編碼(cp950)解,中文會壞。
+    return subprocess.run(
+        ["git", "-C", repo_root, "log", "-1", "--format=%b", sha],
+        capture_output=True, encoding="utf-8", timeout=60, check=True,
+    ).stdout
 
 
 # ---------------------------------------------------------------------------

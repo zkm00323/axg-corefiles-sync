@@ -122,6 +122,25 @@ axg-corefiles-sync/
 
 > **重要：** `build/venv/` 是程式的固定虛擬環境路徑，不能更改位置！
 
+## 更新資訊
+
+更新資訊只寫在發版 commit(最後一個動到 `Setup/<產品>/Src` 的 commit)的內文:
+
+```
+release(aig5): ...(標題給工程看)
+
+[更新資訊 12]
+- 第一條
+- 第二條
+
+Co-Authored-By: ...
+```
+
+`12` 是產品版本,區塊到空行為止。該產品這一輪的檔案全部上傳完後,送到 AXG server,
+Discord 與客戶端都從那裡拿。沒有區塊就不送;送失敗每輪重試,不影響上傳。
+token 用環境變數 `AXG_RELEASE_TOKEN` 或 `build/env.json` 的 `release.token`,
+不需要在 Setup.json 打開 `release.enabled`。
+
 ## 設定檔格式
 
 在 `Setup/` 目錄下為每個專案創建一個資料夾，並包含以下檔案：
